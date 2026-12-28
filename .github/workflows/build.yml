@@ -1,0 +1,152 @@
+name: Build UniXNU boot image (equuleus)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "UniXNU 核心仓库的 ref（默认：已核对过本机 defconfig 的提交）"
+        required: true
+        default: "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
+      musilicium_ref:
+        description: "Mu-Silicium 的 ref（默认：补丁匹配验证过的提交）"
+        required: true
+        default: "afbb34fc538b63ded6b767e644f800c55313e854"
+      device_archive:
+        description: "设备仓库 zip 在仓库中的路径"
+        required: true
+        default: "UniXNU-equuleus-starter.zip"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Locate or unpack the device repository
+        run: |
+          set -euo pipefail
+          if [ -f board.toml ] && [ -f configs/equuleus_defconfig ]; then
+            echo "DEVICE_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            echo "device repository is this repository root"
+          else
+            archive="${{ inputs.device_archive }}"
+            if [ ! -f "$archive" ]; then
+              echo "::error::找不到 $archive，也找不到根目录的 board.toml"
+              exit 1
+            fi
+            mkdir -p _device_unpack
+            unzip -q -o "$archive" -d _device_unpack
+            if [ -f _device_unpack/board.toml ]; then
+              mv _device_unpack device
+            else
+              inner="$(find _device_unpack -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+              [ -n "$inner" ] && mv "$inner" device
+              rm -rf _device_unpack
+            fi
+            test -f device/board.toml
+            echo "DEVICE_DIR=$GITHUB_WORKSPACE/device" >> "$GITHUB_ENV"
+            echo "device repository unpacked from $archive"
+          fi
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Check out Mu-Silicium
+        uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: ${{ inputs.musilicium_ref }}
+          path: Mu-Silicium
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential uuid-dev acpica-tools nasm libssl-dev \
+            clang lld llvm device-tree-compiler mtools \
+            python3 python3-pip
+          python3 -m pip install --break-system-packages --no-warn-script-location \
+            -r Mu-Silicium/pip-requirements.txt
+
+      - name: Prepare EDK II CLANGPDB tool directory
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(dirname "$(readlink -f "$(command -v clang)")")"
+          echo "LLVM_BIN=$LLVM_BIN"
+          mkdir -p "$RUNNER_TEMP/edk2-tools"
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            src="$LLVM_BIN/$t"
+            [ -x "$src" ] || src="$(command -v "$t" || true)"
+            if [ -z "$src" ] || [ ! -x "$src" ]; then echo "missing tool: $t"; exit 1; fi
+            ln -sf "$src" "$RUNNER_TEMP/edk2-tools/$t"
+          done
+          "$RUNNER_TEMP/edk2-tools/clang" --version | head -n1
+          "$RUNNER_TEMP/edk2-tools/lld-link" --version | head -n1
+          echo "CLANG_BIN=$RUNNER_TEMP/edk2-tools/" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/edk2-tools" >> "$GITHUB_PATH"
+
+      - name: Patch Mu-Silicium equuleusPkg for UniXNU
+        run: python3 "$DEVICE_DIR/scripts/make-equuleus-uefi.py" Mu-Silicium
+
+      - name: Configure
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu defconfig equuleus_defconfig -D "$DEVICE_DIR"
+
+      - name: Build package and firmware
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu build package firmware --uefi ../Mu-Silicium
+
+      - name: Pack boot.img
+        working-directory: UniXNU
+        run: |
+          ./unixnu bootimg --uefi ../Mu-Silicium \
+            --dtb ../Mu-Silicium/Resources/DTBs/equuleus.dtb \
+            --ramdisk none
+          ls -lh out/equuleus/boot/boot.img
+          sha256sum out/equuleus/boot/boot.img
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp UniXNU/out/equuleus/boot/boot.img artifacts/boot.img
+          if [ -f Mu-Silicium/Build/equuleusPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd ]; then
+            cp Mu-Silicium/Build/equuleusPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd artifacts/SILICIUM_UEFI.fd
+          fi
+          (cd artifacts && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload boot image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: equuleus-boot-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: equuleus-logs-${{ github.run_number }}
+          path: UniXNU/out/equuleus/logs/
+          if-no-files-found: ignore
+          retention-days: 7
