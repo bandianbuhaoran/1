@@ -111,7 +111,7 @@ jobs:
 
       - name: Build package and firmware
         working-directory: UniXNU
-          env:
+        env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build package firmware --local-module edk2=../Mu-Silicium/Mu_Basecore --uefi ../Mu-Silicium
 
