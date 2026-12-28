@@ -14,7 +14,7 @@ on:
       device_archive:
         description: "设备仓库 zip 在仓库中的路径"
         required: true
-        default: "UniXNU-equuleus-starter.zip"
+        default: "UniXNU-equuleus-starter-v3.zip"
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
           if [ -f board.toml ] && [ -f configs/equuleus_defconfig ]; then
             echo "DEVICE_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
             echo "device repository is this repository root"
-          else
+else
             archive="${{ inputs.device_archive }}"
             if [ ! -f "$archive" ]; then
               echo "::error::找不到 $archive，也找不到根目录的 board.toml"
@@ -63,8 +63,7 @@ jobs:
           path: UniXNU
           submodules: recursive
           fetch-depth: 1
-
-      - name: Check out Mu-Silicium
+- name: Check out Mu-Silicium
         uses: actions/checkout@v4
         with:
           repository: Project-Silicium/Mu-Silicium
@@ -90,7 +89,7 @@ jobs:
           echo "LLVM_BIN=$LLVM_BIN"
           mkdir -p "$RUNNER_TEMP/edk2-tools"
           for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            src="$LLVM_BIN/$t"
+src="$LLVM_BIN/$t"
             [ -x "$src" ] || src="$(command -v "$t" || true)"
             if [ -z "$src" ] || [ ! -x "$src" ]; then echo "missing tool: $t"; exit 1; fi
             ln -sf "$src" "$RUNNER_TEMP/edk2-tools/$t"
@@ -114,15 +113,27 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./unixnu build package firmware --local-module edk2=../Mu-Silicium/Mu_Basecore --uefi ../Mu-Silicium
-
-
+- name: Build DarwinBoot handoff fixture payload
+        run: |
+          set -euo pipefail
+          FIXTURE="$RUNNER_TEMP/darwinboot-fixture"
+          python3 "$DEVICE_DIR/scripts/make-equuleus-darwinboot-fixture.py" "$FIXTURE"
+          STAGE="$RUNNER_TEMP/payload-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/EFI/UniXNU/Payloads"
+          cp "$DEVICE_DIR/payload-darwinboot/EFI/UniXNU/unixnu.toml" "$STAGE/EFI/UniXNU/unixnu.toml"
+          cp "$FIXTURE/kernel.macho" "$STAGE/EFI/UniXNU/Payloads/fixture.macho"
+          cp "$FIXTURE/kernel.macho.adt" "$STAGE/EFI/UniXNU/Payloads/fixture.macho.adt"
+          mformat -C -F -T $((40 * 2048)) -v EQUULEUSESP -i "$RUNNER_TEMP/payload.img" ::
+          mcopy -s -i "$RUNNER_TEMP/payload.img" "$STAGE"/* ::
+          mdir -i "$RUNNER_TEMP/payload.img" ::/EFI/UniXNU
 
       - name: Pack boot.img
         working-directory: UniXNU
         run: |
           ./unixnu bootimg --uefi ../Mu-Silicium \
             --dtb ../Mu-Silicium/Resources/DTBs/equuleus.dtb \
-            --ramdisk none
+--ramdisk "$RUNNER_TEMP/payload.img"
           ls -lh out/equuleus/boot/boot.img
           sha256sum out/equuleus/boot/boot.img
 
